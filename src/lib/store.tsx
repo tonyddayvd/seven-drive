@@ -160,22 +160,29 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
   const [isCloudLoaded, setIsCloudLoaded] = useState(false);
   // Flag para evitar que dados recém-carregados do Supabase disparem um upsert de volta (race condition)
   const skipNextSyncRef = React.useRef(false);
+  // Trava para evitar múltiplas requisições simultâneas de refresh (empilhamento de downloads pesados)
+  const isRefreshingRef = React.useRef(false);
+  // Garante que o fallback de localStorage (sem fotos pesadas) só rode no boot inicial se offline
+  const hasCloudLoadedRef = React.useRef(false);
 
   // 1. Carrega dados do Supabase na inicialização; Supabase é a fonte oficial da verdade
-  const refreshDataFromCloud = async () => {
+  const refreshDataFromCloud = React.useCallback(async () => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
+
     const supabase = createClient();
 
     try {
       const [
-        { data: cloudVehicles },
-        { data: cloudProfiles },
-        { data: cloudContracts },
-        { data: cloudPayments },
-        { data: cloudInspections },
-        { data: cloudMaintenances },
-        { data: cloudFines },
-        { data: cloudExpenses },
-        { data: cloudSettings },
+        vehiclesRes,
+        profilesRes,
+        contractsRes,
+        paymentsRes,
+        inspectionsRes,
+        maintenancesRes,
+        finesRes,
+        expensesRes,
+        settingsRes,
       ] = await Promise.all([
         supabase.from("vehicles").select("*"),
         supabase.from("profiles").select("*"),
@@ -188,101 +195,133 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         supabase.from("system_settings").select("*"),
       ]);
 
-      if (cloudVehicles !== null) {
+      const anyCloudSuccess =
+        (!vehiclesRes.error && vehiclesRes.data !== null) ||
+        (!paymentsRes.error && paymentsRes.data !== null) ||
+        (!inspectionsRes.error && inspectionsRes.data !== null);
+
+      if (anyCloudSuccess) {
+        hasCloudLoadedRef.current = true;
         // Sinaliza que os próximos sets são dados vindos da nuvem, NÃO devem disparar upsert de volta
         skipNextSyncRef.current = true;
-        // Dados retornados do Supabase com sucesso
-        setVehicles(cloudVehicles || []);
-        if (cloudProfiles && cloudProfiles.length > 0) {
-          setProfiles(cloudProfiles);
-          const adminProf = cloudProfiles.find((p: any) => p.role === "admin");
-          if (adminProf?.contato_emergencia?.startsWith("pwd:")) {
-            const remotePass = adminProf.contato_emergencia.replace("pwd:", "");
-            if (remotePass) {
-              setAdminPasswordState(remotePass);
-              if (typeof window !== "undefined") {
-                try {
-                  localStorage.setItem("sevendrive_admin_pass", remotePass);
-                } catch {}
+
+        // Atualiza CADA tabela individualmente apenas se a respectiva consulta teve sucesso sem erro.
+        // Isso impede que um timeout em inspections (fotos base64) apague as imagens já carregadas em memória.
+        if (!vehiclesRes.error && Array.isArray(vehiclesRes.data)) {
+          setVehicles(vehiclesRes.data);
+        }
+
+        if (!profilesRes.error && Array.isArray(profilesRes.data)) {
+          if (profilesRes.data.length > 0) {
+            setProfiles(profilesRes.data);
+            const adminProf = profilesRes.data.find((p: any) => p.role === "admin");
+            if (adminProf?.contato_emergencia?.startsWith("pwd:")) {
+              const remotePass = adminProf.contato_emergencia.replace("pwd:", "");
+              if (remotePass) {
+                setAdminPasswordState(remotePass);
+                if (typeof window !== "undefined") {
+                  try {
+                    localStorage.setItem("sevendrive_admin_pass", remotePass);
+                  } catch {}
+                }
               }
             }
-          }
-        } else {
-          setProfiles(initialProfiles);
-        }
-        setContracts(cloudContracts || []);
-
-        // Traduz o status "recusado" que foi salvo como "pendente_envio" no banco devido à restrição do Supabase
-        const mappedPayments = (cloudPayments || []).map((p: any) => {
-          if (p.status === "pendente_envio" && (p.observacao_admin?.startsWith("RECUSADO:") || p.observacao_admin?.toLowerCase().includes("recusad"))) {
-            return {
-              ...p,
-              status: "recusado",
-              motivo_recusa: p.observacao_admin.replace(/^RECUSADO:\s*/i, ""),
-            };
-          }
-          return p;
-        });
-
-        // Dedup: Remove duplicatas para o mesmo veículo na mesma data de vencimento
-        // Mantém sempre o status mais avançado (confirmado > pendente_conferencia > recusado > atrasado > pendente_envio)
-        const uniquePayments = new Map<string, any>();
-        mappedPayments.forEach((p: any) => {
-          const key = `${p.vehicle_id}-${p.data_vencimento}`;
-          const existing = uniquePayments.get(key);
-          if (!existing) {
-            uniquePayments.set(key, p);
           } else {
-            const scores: Record<string, number> = { confirmado: 4, pendente_conferencia: 3, recusado: 2, atrasado: 1, pendente_envio: 0 };
-            const scoreA = scores[p.status] || 0;
-            const scoreB = scores[existing.status] || 0;
-            // Fica com a intenção mais avançada OU a mais recente se o status for igual
-            if (scoreA > scoreB || (scoreA === scoreB && new Date(p.updated_at).getTime() > new Date(existing.updated_at).getTime())) {
-              uniquePayments.set(key, p);
-              // Como estamos deletando o perdedor, vamos deletar do Supabase para limpar
-              supabase.from("payments").delete().eq("id", existing.id).then();
-            } else {
-              supabase.from("payments").delete().eq("id", p.id).then();
-            }
+            setProfiles(initialProfiles);
           }
-        });
+        }
 
-        // Ordena estritamente por ordem cronológica decrescente da data de vencimento
-        const sortedPayments = Array.from(uniquePayments.values()).sort(
-          (a, b) => new Date(b.data_vencimento).getTime() - new Date(a.data_vencimento).getTime()
-        );
-        
-        setPayments(sortedPayments);
-        
-        setInspections(cloudInspections || []);
-        
-        // Decodifica categoria e forma_pagamento das observações se existirem tags [CATEGORIA | FORMA]
-        const parsedMaintenances = (cloudMaintenances || []).map((m: any) => {
-          let cat: "periodica" | "corretiva" = "periodica";
-          let forma: "locador" | "desconto_aluguel" | "reembolso" = "desconto_aluguel";
-          if (m.observacoes?.includes("[CORRETIVA")) cat = "corretiva";
-          if (m.observacoes?.includes("DESCONTO_ALUGUEL")) forma = "desconto_aluguel";
-          if (m.observacoes?.includes("REEMBOLSO")) forma = "reembolso";
-          if (m.observacoes?.includes("LOCADOR")) forma = "locador";
+        if (!contractsRes.error && Array.isArray(contractsRes.data)) {
+          setContracts(contractsRes.data);
+        }
 
-          return {
-            ...m,
-            categoria: cat,
-            forma_pagamento_responsavel: forma,
-          };
-        });
-        setMaintenances(parsedMaintenances);
-        setFines(cloudFines || []);
-        setExpenses(cloudExpenses || []);
-        if (cloudSettings && cloudSettings.length > 0) {
-          const s = cloudSettings[0] as any;
+        if (!paymentsRes.error && Array.isArray(paymentsRes.data)) {
+          // Traduz o status "recusado" que foi salvo como "pendente_envio" no banco devido à restrição do Supabase
+          const mappedPayments = paymentsRes.data.map((p: any) => {
+            if (p.status === "pendente_envio" && (p.observacao_admin?.startsWith("RECUSADO:") || p.observacao_admin?.toLowerCase().includes("recusad"))) {
+              return {
+                ...p,
+                status: "recusado",
+                motivo_recusa: p.observacao_admin.replace(/^RECUSADO:\s*/i, ""),
+              };
+            }
+            return p;
+          });
+
+          // Dedup: Remove duplicatas para o mesmo veículo na mesma data de vencimento
+          // Mantém sempre o status mais avançado (confirmado > pendente_conferencia > recusado > atrasado > pendente_envio)
+          const uniquePayments = new Map<string, any>();
+          mappedPayments.forEach((p: any) => {
+            const key = `${p.vehicle_id}-${p.data_vencimento}`;
+            const existing = uniquePayments.get(key);
+            if (!existing) {
+              uniquePayments.set(key, p);
+            } else {
+              const scores: Record<string, number> = { confirmado: 4, pendente_conferencia: 3, recusado: 2, atrasado: 1, pendente_envio: 0 };
+              const scoreA = scores[p.status] || 0;
+              const scoreB = scores[existing.status] || 0;
+              // Fica com a intenção mais avançada OU a mais recente se o status for igual
+              if (scoreA > scoreB || (scoreA === scoreB && new Date(p.updated_at).getTime() > new Date(existing.updated_at).getTime())) {
+                uniquePayments.set(key, p);
+                // Como estamos deletando o perdedor, vamos deletar do Supabase para limpar
+                supabase.from("payments").delete().eq("id", existing.id).then();
+              } else {
+                supabase.from("payments").delete().eq("id", p.id).then();
+              }
+            }
+          });
+
+          // Ordena estritamente por ordem cronológica decrescente da data de vencimento
+          const sortedPayments = Array.from(uniquePayments.values()).sort(
+            (a, b) => new Date(b.data_vencimento).getTime() - new Date(a.data_vencimento).getTime()
+          );
+
+          setPayments(sortedPayments);
+        }
+
+        if (!inspectionsRes.error && Array.isArray(inspectionsRes.data)) {
+          setInspections(inspectionsRes.data);
+        } else if (inspectionsRes.error) {
+          console.warn("Aviso ao carregar vistorias (mantendo imagens em memória):", inspectionsRes.error);
+        }
+
+        if (!maintenancesRes.error && Array.isArray(maintenancesRes.data)) {
+          // Decodifica categoria e forma_pagamento das observações se existirem tags [CATEGORIA | FORMA]
+          const parsedMaintenances = maintenancesRes.data.map((m: any) => {
+            let cat: "periodica" | "corretiva" = "periodica";
+            let forma: "locador" | "desconto_aluguel" | "reembolso" = "desconto_aluguel";
+            if (m.observacoes?.includes("[CORRETIVA")) cat = "corretiva";
+            if (m.observacoes?.includes("DESCONTO_ALUGUEL")) forma = "desconto_aluguel";
+            if (m.observacoes?.includes("REEMBOLSO")) forma = "reembolso";
+            if (m.observacoes?.includes("LOCADOR")) forma = "locador";
+
+            return {
+              ...m,
+              categoria: cat,
+              forma_pagamento_responsavel: forma,
+            };
+          });
+          setMaintenances(parsedMaintenances);
+        }
+
+        if (!finesRes.error && Array.isArray(finesRes.data)) {
+          setFines(finesRes.data);
+        }
+
+        if (!expensesRes.error && Array.isArray(expensesRes.data)) {
+          setExpenses(expensesRes.data);
+        }
+
+        if (!settingsRes.error && Array.isArray(settingsRes.data) && settingsRes.data.length > 0) {
+          const s = settingsRes.data[0] as any;
           setSettings({
             ...s,
             whatsapp_gestor: s.whatsapp_gestor || "82988883740",
           });
         }
-      } else {
-        // Fallback somente se offline / sem conexão com o Supabase
+      } else if (!hasCloudLoadedRef.current) {
+        // Fallback SOMENTE no carregamento inicial se totalmente offline.
+        // Nunca sobrescreve dados já carregados da nuvem (evita carregar cache local sem fotos).
         if (typeof window !== "undefined") {
           try {
             const savedVehicles = localStorage.getItem("sevendrive_vehicles");
@@ -310,8 +349,9 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         }
       }
     } catch (err) {
-      console.error("Erro conectando com Supabase, usando persistência local:", err);
+      console.error("Erro conectando com Supabase, preservando estado atual:", err);
     } finally {
+      isRefreshingRef.current = false;
       setIsCloudLoaded(true);
     }
 
@@ -328,13 +368,25 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         }
       } catch {}
     }
-  };
+  }, []);
 
   useEffect(() => {
     refreshDataFromCloud();
   }, []);
 
-  // Salva no Supabase e no localStorage sempre que houver alterações
+  // Persiste apenas estado de autenticação localmente (sem disparar sync pesado na nuvem)
+  useEffect(() => {
+    if (!isCloudLoaded || typeof window === "undefined") return;
+    try {
+      sessionStorage.setItem("sevendrive_admin_auth", String(isAdminAuthenticated));
+      localStorage.setItem("sevendrive_admin_pass", adminPassword);
+    } catch {}
+  }, [isAdminAuthenticated, adminPassword, isCloudLoaded]);
+
+  // Salva no localStorage (tabelas leves) e sincroniza tabelas leves no Supabase.
+  // Tabelas com imagens base64 pesadas (inspections, maintenances, payments, expenses) são salvas
+  // diretamente pelas suas ações pontuais (submit, confirm, reject, update, add, delete),
+  // evitando uploads redundantes de 15-20MB que congestionavam a rede e causavam timeouts.
   useEffect(() => {
     if (!isCloudLoaded) return;
 
@@ -343,34 +395,14 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         localStorage.setItem("sevendrive_vehicles", JSON.stringify(vehicles));
         localStorage.setItem("sevendrive_profiles", JSON.stringify(profiles));
         localStorage.setItem("sevendrive_contracts", JSON.stringify(contracts));
-        localStorage.setItem("sevendrive_payments", JSON.stringify(payments));
-        localStorage.setItem("sevendrive_inspections", JSON.stringify(inspections));
-        localStorage.setItem("sevendrive_maintenances", JSON.stringify(maintenances));
         localStorage.setItem("sevendrive_fines", JSON.stringify(fines));
-        localStorage.setItem("sevendrive_expenses", JSON.stringify(expenses));
         localStorage.setItem("sevendrive_settings", JSON.stringify(settings));
-        sessionStorage.setItem("sevendrive_admin_auth", String(isAdminAuthenticated));
-        localStorage.setItem("sevendrive_admin_pass", adminPassword);
       } catch (quotaErr) {
         console.warn("LocalStorage atingiu cota de armazenamento, preservando funcionamento:", quotaErr);
-        try {
-          // Salva dados sem campos de fotos pesadas para não estourar a memória local do navegador
-          const lightInspections = inspections.slice(0, 3).map((i) => ({
-            id: i.id,
-            payment_id: i.payment_id,
-            vehicle_id: i.vehicle_id,
-            driver_id: i.driver_id,
-            km_registrado: i.km_registrado,
-            status_conferencia: i.status_conferencia,
-            observacoes: i.observacoes,
-            created_at: i.created_at,
-          }));
-          localStorage.setItem("sevendrive_inspections", JSON.stringify(lightInspections));
-        } catch {}
       }
     }
 
-    // Persistência em Nuvem (Supabase)
+    // Persistência em Nuvem (Supabase) apenas para tabelas leves sem base64
     // Pula o upsert se os dados acabaram de ser carregados do Supabase (evita sobrescrever dados de outro dispositivo)
     if (skipNextSyncRef.current) {
       // Reseta a flag após um breve delay para cobrir todo o batch de state updates do React
@@ -384,33 +416,7 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         if (profiles.length) await supabase.from("profiles").upsert(profiles);
         if (vehicles.length) await supabase.from("vehicles").upsert(vehicles);
         if (contracts.length) await supabase.from("contracts").upsert(contracts);
-        
-        if (payments.length) {
-          // Prepara para o Supabase mapeando o status "recusado" (que não existe na constraint do banco) para "pendente_envio"
-          const cloudSafePayments = payments.map(p => {
-            const { motivo_recusa, ...rest } = p;
-            if (rest.status === "recusado") {
-              return {
-                ...rest,
-                status: "pendente_envio",
-                observacao_admin: `RECUSADO: ${motivo_recusa || ""}`
-              };
-            }
-            return rest;
-          });
-          await supabase.from("payments").upsert(cloudSafePayments);
-        }
-        
-        if (inspections.length) await supabase.from("inspections").upsert(inspections);
-        if (maintenances.length) {
-          const cloudSafeMaints = maintenances.map(m => {
-            const { categoria, forma_pagamento_responsavel, valor_aprovado, ...rest } = m;
-            return rest;
-          });
-          await supabase.from("maintenances").upsert(cloudSafeMaints);
-        }
         if (fines.length) await supabase.from("fines").upsert(fines);
-        if (expenses.length) await supabase.from("expenses").upsert(expenses);
         if (settings) {
           const { whatsapp_gestor, ...cloudSafeSettings } = settings;
           await supabase.from("system_settings").upsert([cloudSafeSettings]);
@@ -429,14 +435,8 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
     vehicles,
     profiles,
     contracts,
-    payments,
-    inspections,
-    maintenances,
     fines,
-    expenses,
     settings,
-    isAdminAuthenticated,
-    adminPassword,
     isCloudLoaded,
   ]);
 
@@ -519,7 +519,12 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         if (!rule.ativo) return;
 
         const lastMaint = maintenances
-          .filter((m) => m.vehicle_id === veh.id && m.tipo_item.toLowerCase().includes(rule.nome_item.toLowerCase()))
+          .filter(
+            (m) =>
+              m.vehicle_id === veh.id &&
+              m.status !== "recusado" &&
+              m.tipo_item.toLowerCase().includes(rule.nome_item.toLowerCase())
+          )
           .sort((a, b) => b.km_realizado - a.km_realizado)[0];
 
         const kmBase = lastMaint ? lastMaint.km_realizado : veh.km_inicial;
@@ -818,12 +823,24 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
     }
 
     if (newPayments.length > 0) {
+      let toInsertCloud: Payment[] = [];
       setPayments((prev) => {
         const existingKeys = new Set(prev.map((p) => `${p.contract_id}-${p.data_vencimento}`));
         const filteredNew = newPayments.filter((p) => !existingKeys.has(`${p.contract_id}-${p.data_vencimento}`));
         if (filteredNew.length === 0) return prev;
+        toInsertCloud = filteredNew;
         return [...prev, ...filteredNew];
       });
+      // Persiste apenas as parcelas novas geradas (leves, sem base64) diretamente no Supabase
+      setTimeout(async () => {
+        if (toInsertCloud.length === 0) return;
+        try {
+          const supabase = createClient();
+          await supabase.from("payments").upsert(toInsertCloud);
+        } catch (err) {
+          console.warn("Aviso ao salvar novas parcelas futuras no Supabase:", err);
+        }
+      }, 200);
     }
   };
 

@@ -33,13 +33,14 @@ export default function MotoristaPage() {
     resetPaymentIntention,
   } = useSevenDrive();
 
-  // Sincronização automática em segundo plano para refletir aprovação/recusa em tempo real
+  // Sincronização automática em segundo plano (30s, pausando se a aba estiver oculta)
   useEffect(() => {
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       refreshDataFromCloud().catch(() => {});
-    }, 10000);
+    }, 30000);
     return () => clearInterval(interval);
-  }, []);
+  }, [refreshDataFromCloud]);
 
   const driversList = profiles.filter((p) => p.role === "driver");
 

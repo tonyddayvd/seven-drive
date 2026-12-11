@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useSevenDrive } from "@/lib/store";
 import { formatCurrency, formatDate, formatDateTime, formatKM, formatPlate } from "@/lib/utils";
 import {
@@ -52,17 +52,29 @@ export default function ConferenciaPage() {
   const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
   const [zoomScale, setZoomScale] = useState<number>(1);
 
-  // Polling automático da nuvem a cada 12 segundos para manter a fila sempre atualizada
+  const zoomImageRef = useRef(zoomImage);
+  const modalActionRef = useRef(modalAction);
+  useEffect(() => {
+    zoomImageRef.current = zoomImage;
+  }, [zoomImage]);
+  useEffect(() => {
+    modalActionRef.current = modalAction;
+  }, [modalAction]);
+
+  // Polling automático suave da nuvem a cada 45s (pausa enquanto analisa foto ampliada, modal aberto ou aba oculta)
   useEffect(() => {
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (zoomImageRef.current || modalActionRef.current) return;
       refreshDataFromCloud().catch(() => {});
-    }, 12000);
+    }, 45000);
     return () => clearInterval(interval);
-  }, []);
+  }, [refreshDataFromCloud]);
 
-  // Garante que haja um item selecionado caso a fila mude
+  // Garante que haja um item selecionado caso a fila mude (sem desmarcar o item atual se ele ainda existir)
   useEffect(() => {
-    if (!selectedPaymentId && pendingPayments.length > 0) {
+    const stillExists = pendingPayments.some((p) => p.id === selectedPaymentId);
+    if ((!selectedPaymentId || !stillExists) && pendingPayments.length > 0) {
       setSelectedPaymentId(pendingPayments[0].id);
     }
   }, [pendingPayments, selectedPaymentId]);
