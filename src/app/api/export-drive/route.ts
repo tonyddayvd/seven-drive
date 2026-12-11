@@ -301,7 +301,7 @@ export async function POST(request: Request) {
         notConfigured: true,
         missing: cfg.missing,
         message:
-          "A exportação para o Google Drive ainda não está configurada. Configure a variável GOOGLE_SERVICE_ACCOUNT_KEY na Vercel (e compartilhe a pasta raiz com o e-mail da conta de serviço como Editor) para ativar. Nenhuma foto foi apagada do aplicativo.",
+          "Exportação ainda não configurada — falta criar a conta de serviço no Google Cloud, compartilhar a pasta raiz como Editor e configurar a chave GOOGLE_SERVICE_ACCOUNT_KEY na Vercel. Nenhuma foto foi apagada do aplicativo.",
       });
     }
 
