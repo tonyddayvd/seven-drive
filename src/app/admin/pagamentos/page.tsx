@@ -4,6 +4,16 @@ import React, { useState } from "react";
 import { useSevenDrive } from "@/lib/store";
 import { Payment } from "@/types/database";
 import { formatCurrency, formatDate, formatPlate, isPaymentLate } from "@/lib/utils";
+import {
+  getPaymentDriveArchive,
+  parseDriveArchive,
+  preserveDriveArchiveTag,
+} from "@/lib/drive-archive";
+import {
+  DriveExportAction,
+  DriveExportBanner,
+  DriveExportFeedback,
+} from "@/components/drive-export/DriveExportAction";
 import { InspectionStep, InspectionPhotos } from "@/components/inspection-camera/InspectionStep";
 import {
   DollarSign,
@@ -27,6 +37,7 @@ import { compressImage } from "@/lib/image-compressor";
 export default function PagamentosPage() {
   const {
     payments,
+    inspections,
     vehicles,
     profiles,
     addPayment,
@@ -34,12 +45,14 @@ export default function PagamentosPage() {
     deletePayment,
     submitPaymentAndInspection,
     confirmPaymentAndInspection,
+    refreshDataFromCloud,
   } = useSevenDrive();
 
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null);
+  const [driveFeedback, setDriveFeedback] = useState<DriveExportFeedback | null>(null);
 
   // Modal de Lançamento Completo com Vistoria (Admin pode usar Galeria!)
   const [isInspectionModalOpen, setIsInspectionModalOpen] = useState(false);
@@ -154,7 +167,7 @@ export default function PagamentosPage() {
       data_vencimento: payment.data_vencimento,
       data_pagamento: payment.data_pagamento ? payment.data_pagamento.split("T")[0] : "",
       status: payment.status,
-      observacao_admin: payment.observacao_admin || "",
+      observacao_admin: parseDriveArchive(payment.observacao_admin).cleanText,
     });
     setIsModalOpen(true);
   };
@@ -170,7 +183,10 @@ export default function PagamentosPage() {
         data_vencimento: formData.data_vencimento,
         data_pagamento: formData.data_pagamento ? new Date(formData.data_pagamento).toISOString() : null,
         status: formData.status,
-        observacao_admin: formData.observacao_admin,
+        observacao_admin: preserveDriveArchiveTag(
+          editingPayment.observacao_admin,
+          formData.observacao_admin
+        ),
       });
     } else {
       addPayment({
@@ -224,6 +240,9 @@ export default function PagamentosPage() {
         </button>
       </div>
 
+      {/* Feedback de Exportação para o Google Drive */}
+      <DriveExportBanner feedback={driveFeedback} onClose={() => setDriveFeedback(null)} />
+
       {/* Filtros e Busca */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 bg-zinc-900 border border-zinc-800 p-3 rounded-xl">
         <div className="relative flex-1">
@@ -265,6 +284,7 @@ export default function PagamentosPage() {
                 <th className="py-3.5 px-4">Vencimento</th>
                 <th className="py-3.5 px-4">Data Pagamento</th>
                 <th className="py-3.5 px-4">Status</th>
+                <th className="py-3.5 px-4">Google Drive</th>
                 <th className="py-3.5 px-4 text-right">Ações do Admin</th>
               </tr>
             </thead>
@@ -272,6 +292,20 @@ export default function PagamentosPage() {
               {filteredPayments.map((p) => {
                 const driver = profiles.find((d) => d.id === p.driver_id);
                 const vehicle = vehicles.find((v) => v.id === p.vehicle_id);
+                const linkedInspection = inspections.find((i) => i.payment_id === p.id);
+                const archive = getPaymentDriveArchive(
+                  p.observacao_admin,
+                  linkedInspection?.observacoes
+                );
+                const hasMedia = Boolean(
+                  p.comprovante_url ||
+                    linkedInspection?.foto_odometro_url ||
+                    linkedInspection?.foto_frente_url ||
+                    linkedInspection?.foto_lateral_esq_url ||
+                    linkedInspection?.foto_lateral_dir_url ||
+                    linkedInspection?.foto_traseira_url ||
+                    linkedInspection?.foto_interior_url
+                );
 
                 return (
                   <tr key={p.id} className="hover:bg-zinc-800/40 transition">
@@ -327,6 +361,21 @@ export default function PagamentosPage() {
                           </span>
                         );
                       })()}
+                    </td>
+                    <td className="py-3.5 px-4">
+                      {archive.archived || hasMedia || p.status === "confirmado" || p.status === "pendente_conferencia" ? (
+                        <DriveExportAction
+                          type="payment"
+                          recordId={p.id}
+                          label={`Pagamento ${formatDate(p.data_vencimento)} - ${driver?.full_name || "Motorista"}`}
+                          archive={archive}
+                          onExported={refreshDataFromCloud}
+                          onFeedback={setDriveFeedback}
+                          compact
+                        />
+                      ) : (
+                        <span className="text-[11px] text-zinc-600">-</span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">

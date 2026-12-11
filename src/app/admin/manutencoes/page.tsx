@@ -4,6 +4,13 @@ import React, { useState } from "react";
 import { useSevenDrive } from "@/lib/store";
 import { Maintenance, MaintenanceRule } from "@/types/database";
 import { formatCurrency, formatKM, formatDate, formatPlate } from "@/lib/utils";
+import { parseDriveArchive, preserveDriveArchiveTag } from "@/lib/drive-archive";
+import {
+  DriveArchivedBadge,
+  DriveExportAction,
+  DriveExportBanner,
+  DriveExportFeedback,
+} from "@/components/drive-export/DriveExportAction";
 import {
   Wrench,
   Plus,
@@ -48,6 +55,7 @@ export default function ManutencoesPage() {
   const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
   const [isLogModalOpen, setIsLogModalOpen] = useState(false);
   const [approvalFeedback, setApprovalFeedback] = useState<string | null>(null);
+  const [driveFeedback, setDriveFeedback] = useState<DriveExportFeedback | null>(null);
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
   const [zoomScale, setZoomScale] = useState<number>(1);
@@ -67,12 +75,13 @@ export default function ManutencoesPage() {
 
   const openEditModal = (m: Maintenance) => {
     setEditingMaint(m);
+    const parsedObs = parseDriveArchive(m.observacoes);
     setEditForm({
       tipo_item: m.tipo_item || "",
       km_realizado: Number(m.km_realizado) || 0,
       data_realizada: m.data_realizada || new Date().toISOString().split("T")[0],
       valor_custo: Number(m.valor_custo) || 0,
-      observacoes: m.observacoes || "",
+      observacoes: parsedObs.cleanText,
       syncVehicleKm: false,
     });
   };
@@ -91,7 +100,7 @@ export default function ManutencoesPage() {
         km_realizado: newKm,
         data_realizada: editForm.data_realizada || editingMaint.data_realizada,
         valor_custo: Number(editForm.valor_custo) || 0,
-        observacoes: editForm.observacoes,
+        observacoes: preserveDriveArchiveTag(editingMaint.observacoes, editForm.observacoes),
       });
 
       if (editForm.syncVehicleKm) {
@@ -376,6 +385,9 @@ export default function ManutencoesPage() {
         </div>
       )}
 
+      {/* Feedback de Exportação para o Google Drive */}
+      <DriveExportBanner feedback={driveFeedback} onClose={() => setDriveFeedback(null)} />
+
       {/* Solicitações de Manutenção do Motorista Pendentes de Aprovação */}
       {pendingRequests.length > 0 ? (
         <div className="bg-zinc-900 border-2 border-amber-500/60 rounded-2xl p-6 space-y-4 shadow-xl shadow-amber-950/20 animate-fade-in">
@@ -395,6 +407,7 @@ export default function ManutencoesPage() {
             {pendingRequests.map((req) => {
               const veh = vehicles.find((v) => v.id === req.vehicle_id);
               const driver = profiles.find((p) => p.id === req.driver_id);
+              const archive = parseDriveArchive(req.observacoes);
 
               return (
                 <div key={req.id} className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 space-y-3 text-xs">
@@ -428,42 +441,57 @@ export default function ManutencoesPage() {
                     </div>
                   )}
 
-                  {req.observacoes && (
+                  {archive.cleanText && (
                     <p className="text-[11px] text-zinc-400 italic bg-zinc-900/50 p-2 rounded border border-zinc-800/60">
-                      "{req.observacoes}"
+                      "{archive.cleanText}"
                     </p>
                   )}
 
-                  <div className="flex items-center gap-2 pt-1">
-                    {req.foto_nota_url && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setZoomImage({
-                            url: req.foto_nota_url!,
-                            title: `Nota Fiscal - ${req.tipo_item} (${formatCurrency(req.valor_custo)})`,
-                          })
-                        }
-                        className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-blue-400 font-semibold border border-zinc-700 text-[11px] flex items-center gap-1.5 transition"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        Ver Nota Fiscal
-                      </button>
-                    )}
-                    {req.foto_odometro_url && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setZoomImage({
-                            url: req.foto_odometro_url!,
-                            title: `Odômetro - ${formatKM(req.km_realizado)}`,
-                          })
-                        }
-                        className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-amber-400 font-semibold border border-zinc-700 text-[11px] flex items-center gap-1.5 transition"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        Foto Odômetro
-                      </button>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {archive.archived ? (
+                      <DriveArchivedBadge archive={archive} compact />
+                    ) : (
+                      <>
+                        {req.foto_nota_url && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setZoomImage({
+                                url: req.foto_nota_url!,
+                                title: `Nota Fiscal - ${req.tipo_item} (${formatCurrency(req.valor_custo)})`,
+                              })
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-blue-400 font-semibold border border-zinc-700 text-[11px] flex items-center gap-1.5 transition"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Ver Nota Fiscal
+                          </button>
+                        )}
+                        {req.foto_odometro_url && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setZoomImage({
+                                url: req.foto_odometro_url!,
+                                title: `Odômetro - ${formatKM(req.km_realizado)}`,
+                              })
+                            }
+                            className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-amber-400 font-semibold border border-zinc-700 text-[11px] flex items-center gap-1.5 transition"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Foto Odômetro
+                          </button>
+                        )}
+                        <DriveExportAction
+                          type="maintenance"
+                          recordId={req.id}
+                          label={`${req.tipo_item} (${formatDate(req.data_realizada)})`}
+                          archive={archive}
+                          onExported={refreshDataFromCloud}
+                          onFeedback={setDriveFeedback}
+                          compact
+                        />
+                      </>
                     )}
                   </div>
 
@@ -609,6 +637,7 @@ export default function ManutencoesPage() {
                 })
                 .map((m) => {
                 const veh = vehicles.find((v) => v.id === m.vehicle_id);
+                const archive = parseDriveArchive(m.observacoes);
 
                 return (
                   <tr key={m.id} className="hover:bg-zinc-800/40 transition">
@@ -651,38 +680,51 @@ export default function ManutencoesPage() {
                       </span>
                     </td>
                     <td className="py-3 px-4">
-                      <div className="flex items-center gap-2">
-                        {m.foto_nota_url && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setZoomImage({
-                                url: m.foto_nota_url!,
-                                title: `Nota Fiscal - ${m.tipo_item} (${formatCurrency(m.valor_custo)})`,
-                              })
-                            }
-                            className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-blue-400 text-[11px] border border-zinc-700 flex items-center gap-1 transition"
-                          >
-                            <Eye className="w-3 h-3" />
-                            Ver Nota Fiscal
-                          </button>
-                        )}
-                        {m.foto_odometro_url && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setZoomImage({
-                                url: m.foto_odometro_url!,
-                                title: `Odômetro - ${formatKM(m.km_realizado)}`,
-                              })
-                            }
-                            className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-amber-400 text-[11px] border border-zinc-700 flex items-center gap-1 transition"
-                          >
-                            <Eye className="w-3 h-3" />
-                            Foto Odômetro
-                          </button>
-                        )}
-                      </div>
+                      {archive.archived ? (
+                        <DriveArchivedBadge archive={archive} compact />
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {m.foto_nota_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setZoomImage({
+                                  url: m.foto_nota_url!,
+                                  title: `Nota Fiscal - ${m.tipo_item} (${formatCurrency(m.valor_custo)})`,
+                                })
+                              }
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-blue-400 text-[11px] border border-zinc-700 flex items-center gap-1 transition"
+                            >
+                              <Eye className="w-3 h-3" />
+                              Ver Nota Fiscal
+                            </button>
+                          )}
+                          {m.foto_odometro_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setZoomImage({
+                                  url: m.foto_odometro_url!,
+                                  title: `Odômetro - ${formatKM(m.km_realizado)}`,
+                                })
+                              }
+                              className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-amber-400 text-[11px] border border-zinc-700 flex items-center gap-1 transition"
+                            >
+                              <Eye className="w-3 h-3" />
+                              Foto Odômetro
+                            </button>
+                          )}
+                          <DriveExportAction
+                            type="maintenance"
+                            recordId={m.id}
+                            label={`${m.tipo_item} (${formatDate(m.data_realizada)})`}
+                            archive={archive}
+                            onExported={refreshDataFromCloud}
+                            onFeedback={setDriveFeedback}
+                            compact
+                          />
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4">
                       <div className="flex items-center justify-end gap-1.5">
@@ -909,21 +951,28 @@ export default function ManutencoesPage() {
                 </button>
               </div>
 
-              {editingMaint.foto_odometro_url && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setZoomImage({
-                      url: editingMaint.foto_odometro_url!,
-                      title: `Foto do Odômetro - ${editingMaint.tipo_item} (${formatDate(editingMaint.data_realizada)})`,
-                    })
-                  }
-                  className="w-full py-2 px-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold flex items-center justify-center gap-2 transition"
-                >
-                  <Eye className="w-4 h-4" />
-                  Conferir Foto do Odômetro desta Revisão
-                </button>
-              )}
+              {(() => {
+                const editArchive = parseDriveArchive(editingMaint.observacoes);
+                if (editArchive.archived) {
+                  return <DriveArchivedBadge archive={editArchive} compact />;
+                }
+                if (!editingMaint.foto_odometro_url) return null;
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setZoomImage({
+                        url: editingMaint.foto_odometro_url!,
+                        title: `Foto do Odômetro - ${editingMaint.tipo_item} (${formatDate(editingMaint.data_realizada)})`,
+                      })
+                    }
+                    className="w-full py-2 px-3 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold flex items-center justify-center gap-2 transition"
+                  >
+                    <Eye className="w-4 h-4" />
+                    Conferir Foto do Odômetro desta Revisão
+                  </button>
+                );
+              })()}
 
               <form onSubmit={handleSaveEdit} className="space-y-4 text-xs">
                 <div className="p-3 rounded-xl bg-blue-950/30 border border-blue-500/40 space-y-1.5">

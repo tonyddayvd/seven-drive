@@ -26,6 +26,7 @@ import {
   initialSettings,
 } from "./mock-data";
 import { createClient } from "./supabase/client";
+import { preserveDriveArchiveTag } from "./drive-archive";
 
 export interface AlertItem {
   id: string;
@@ -973,11 +974,16 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
     const payment = payments.find((p) => p.id === paymentId);
     if (!payment) return;
 
+    const finalObservation = preserveDriveArchiveTag(
+      payment.observacao_admin,
+      observation || "Confirmado e baixado pelo Locador."
+    );
+
     const updatedPayment = {
       ...payment,
       status: "confirmado" as const,
       data_pagamento: new Date().toISOString(),
-      observacao_admin: observation || "Confirmado e baixado pelo Locador.",
+      observacao_admin: finalObservation,
       updated_at: new Date().toISOString(),
     };
 
@@ -1016,7 +1022,7 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         supabase.from("payments").update({
           status: "confirmado",
           data_pagamento: new Date().toISOString(),
-          observacao_admin: observation || "Confirmado e baixado pelo Locador.",
+          observacao_admin: finalObservation,
           updated_at: new Date().toISOString(),
         }).eq("id", paymentId),
         inspection

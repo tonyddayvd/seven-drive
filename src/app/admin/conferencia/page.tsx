@@ -3,6 +3,13 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useSevenDrive } from "@/lib/store";
 import { formatCurrency, formatDate, formatDateTime, formatKM, formatPlate } from "@/lib/utils";
+import { getPaymentDriveArchive, parseDriveArchive } from "@/lib/drive-archive";
+import {
+  DriveArchivedBadge,
+  DriveExportAction,
+  DriveExportBanner,
+  DriveExportFeedback,
+} from "@/components/drive-export/DriveExportAction";
 import {
   FileCheck,
   CheckCircle2,
@@ -42,6 +49,7 @@ export default function ConferenciaPage() {
   const [adminObservation, setAdminObservation] = useState("");
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [driveFeedback, setDriveFeedback] = useState<DriveExportFeedback | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   // Modais de Ação
@@ -195,6 +203,9 @@ export default function ConferenciaPage() {
         </div>
       )}
 
+      {/* Feedback de Exportação para o Google Drive */}
+      <DriveExportBanner feedback={driveFeedback} onClose={() => setDriveFeedback(null)} />
+
       {pendingPayments.length === 0 ? (
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-12 text-center">
           <div className="w-14 h-14 rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center mx-auto mb-4">
@@ -254,7 +265,14 @@ export default function ConferenciaPage() {
 
           {/* Colunas 2 e 3: Visualizador Lado a Lado (Comprovante x Vistoria) */}
           <div className="lg:col-span-2 space-y-6">
-            {currentPayment && (
+            {currentPayment && (() => {
+              const currentArchive = getPaymentDriveArchive(
+                currentPayment.observacao_admin,
+                currentInspection?.observacoes
+              );
+              const cleanInspectionNotes = parseDriveArchive(currentInspection?.observacoes).cleanText;
+
+              return (
               <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6 space-y-6">
                 {/* Cabeçalho do Item Selecionado */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-zinc-800 gap-2">
@@ -280,7 +298,27 @@ export default function ConferenciaPage() {
                   </div>
                 </div>
 
-                {/* VISUALIZAÇÃO LADO A LADO */}
+                {/* SE JÁ ARQUIVADO NO GOOGLE DRIVE: exibe apenas status, data e link sem fotos */}
+                {currentArchive.archived ? (
+                  <div className="space-y-4">
+                    <DriveArchivedBadge archive={currentArchive} />
+
+                    {/* Comparativo de KM mantido como referência */}
+                    <div className="bg-zinc-950/80 border border-zinc-800 rounded-xl p-3 text-xs space-y-1">
+                      <div className="flex justify-between">
+                        <span className="text-zinc-400">KM Anterior no Sistema:</span>
+                        <span className="font-mono text-zinc-300">{formatKM(currentVehicle?.km_atual)}</span>
+                      </div>
+                      <div className="flex justify-between font-bold">
+                        <span className="text-amber-400">Novo KM a ser Registrado:</span>
+                        <span className="font-mono text-emerald-400">
+                          {formatKM(currentInspection?.km_registrado || currentVehicle?.km_atual)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                /* VISUALIZAÇÃO LADO A LADO */
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {/* LADO 1: COMPROVANTE BANCÁRIO */}
                   <div className="space-y-3">
@@ -434,12 +472,13 @@ export default function ConferenciaPage() {
                     </div>
                   </div>
                 </div>
+                )}
 
                 {/* Observações da Vistoria pelo Motorista */}
-                {currentInspection?.observacoes && (
+                {cleanInspectionNotes && (
                   <div className="bg-zinc-950 p-3 rounded-xl border border-zinc-800 text-xs">
                     <span className="text-zinc-400 font-bold block mb-0.5">Nota do Motorista:</span>
-                    <p className="text-zinc-300 italic">{currentInspection.observacoes}</p>
+                    <p className="text-zinc-300 italic">{cleanInspectionNotes}</p>
                   </div>
                 )}
 
@@ -457,36 +496,52 @@ export default function ConferenciaPage() {
                   />
                 </div>
 
-                {/* AÇÕES: EXCLUIR, RECUSAR OU CONFIRMAR */}
-                <div className="flex flex-col sm:flex-row items-center justify-end gap-3 pt-4 border-t border-zinc-800">
-                  <button
-                    type="button"
-                    onClick={() => setModalAction('excluir')}
-                    className="w-full sm:w-auto px-5 py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 font-bold text-xs flex items-center justify-center gap-2 transition"
-                  >
-                    <span>Excluir Intenção</span>
-                  </button>
+                {/* AÇÕES: EXPORTAR DRIVE, EXCLUIR, RECUSAR OU CONFIRMAR */}
+                <div className="flex flex-col sm:flex-row flex-wrap items-center justify-between gap-3 pt-4 border-t border-zinc-800">
+                  <div className="w-full sm:w-auto">
+                    {!currentArchive.archived && (
+                      <DriveExportAction
+                        type="payment"
+                        recordId={currentPayment.id}
+                        label={`Pagamento ${formatDate(currentPayment.data_vencimento)} - ${currentDriver?.full_name || "Motorista"}`}
+                        archive={currentArchive}
+                        onExported={refreshDataFromCloud}
+                        onFeedback={setDriveFeedback}
+                      />
+                    )}
+                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setModalAction('recusar')}
-                    className="w-full sm:w-auto px-5 py-3 rounded-xl bg-red-950/40 hover:bg-red-950/80 text-red-400 border border-red-800/80 font-bold text-xs flex items-center justify-center gap-2 transition"
-                  >
-                    <XCircle className="w-4 h-4" />
-                    <span>Recusar Intenção</span>
-                  </button>
+                  <div className="flex flex-col sm:flex-row items-center justify-end gap-3 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => setModalAction('excluir')}
+                      className="w-full sm:w-auto px-5 py-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 font-bold text-xs flex items-center justify-center gap-2 transition"
+                    >
+                      <span>Excluir Intenção</span>
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={handleConfirm}
-                    className="w-full sm:w-auto px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 transition"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Confirmar e Dar Baixa (Quitar Aluguel)</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => setModalAction('recusar')}
+                      className="w-full sm:w-auto px-5 py-3 rounded-xl bg-red-950/40 hover:bg-red-950/80 text-red-400 border border-red-800/80 font-bold text-xs flex items-center justify-center gap-2 transition"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      <span>Recusar Intenção</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleConfirm}
+                      className="w-full sm:w-auto px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 transition"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>Confirmar e Dar Baixa (Quitar Aluguel)</span>
+                    </button>
+                  </div>
                 </div>
               </div>
-            )}
+              );
+            })()}
           </div>
         </div>
       )}

@@ -3,6 +3,7 @@
 import React from "react";
 import { useSevenDrive } from "@/lib/store";
 import { formatCurrency, formatDate, formatDateTime } from "@/lib/utils";
+import { parseDriveArchive } from "@/lib/drive-archive";
 import { History, CheckCircle2, Clock, FileText, AlertCircle } from "lucide-react";
 
 export default function MotoristaHistoricoPage() {
@@ -28,6 +29,7 @@ export default function MotoristaHistoricoPage() {
 
       <div className="space-y-3">
         {driverPayments.map((p) => {
+          const parsedAdminObs = parseDriveArchive(p.observacao_admin);
           return (
             <div
               key={p.id}
@@ -62,14 +64,14 @@ export default function MotoristaHistoricoPage() {
                   Vencimento: {formatDate(p.data_vencimento)}
                   {p.data_pagamento && ` • Pago em: ${formatDateTime(p.data_pagamento)}`}
                 </p>
-                {p.observacao_admin && (
+                {parsedAdminObs.cleanText && (
                   <p className="text-[11px] text-zinc-300 italic bg-zinc-950 px-2.5 py-1 rounded border border-zinc-800/80 mt-1">
-                    Locador: {p.observacao_admin}
+                    Locador: {parsedAdminObs.cleanText}
                   </p>
                 )}
               </div>
 
-              {p.comprovante_url && (
+              {!parsedAdminObs.archived && p.comprovante_url && (
                 <a
                   href={p.comprovante_url}
                   target="_blank"
