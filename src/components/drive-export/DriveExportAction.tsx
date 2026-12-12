@@ -221,7 +221,7 @@ export function DriveExportAction({
       if (data.notConfigured) {
         const msg =
           data.message ||
-          "Exportação ainda não configurada — falta criar a conta de serviço e configurar a chave GOOGLE_SERVICE_ACCOUNT_KEY na Vercel. Nenhuma foto foi apagada do aplicativo.";
+          "Exportação ainda não configurada — faltam as credenciais OAuth2 do Google Drive na Vercel (GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET e GOOGLE_OAUTH_REFRESH_TOKEN). Nenhuma foto foi apagada do aplicativo.";
         setPhase({ step: "warning", message: msg });
         onFeedback({ kind: "warning", message: msg });
         return;

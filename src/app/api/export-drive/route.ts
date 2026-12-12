@@ -16,10 +16,10 @@ import {
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-interface ServiceAccountCredentials {
-  client_email: string;
-  private_key: string;
-  project_id?: string;
+interface OAuthDriveCredentials {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
 }
 
 interface PreparedFile {
@@ -30,69 +30,44 @@ interface PreparedFile {
 
 function getDriveConfigStatus(): {
   configured: boolean;
+  authMode: "oauth2";
   rootFolderId: string;
-  credentials: ServiceAccountCredentials | null;
+  credentials: OAuthDriveCredentials | null;
   missing: string[];
-  parseError?: string;
 } {
   const rootFolderId =
     (process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || "").trim() ||
     DEFAULT_GOOGLE_DRIVE_ROOT_FOLDER_ID;
-  const rawKey = (process.env.GOOGLE_SERVICE_ACCOUNT_KEY || "").trim();
+  const clientId = (process.env.GOOGLE_OAUTH_CLIENT_ID || "").trim();
+  const clientSecret = (process.env.GOOGLE_OAUTH_CLIENT_SECRET || "").trim();
+  const refreshToken = (process.env.GOOGLE_OAUTH_REFRESH_TOKEN || "").trim();
 
   const missing: string[] = [];
-  if (!process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID?.trim()) {
-    // Temos o fallback conhecido da pasta raiz, mas avisamos se não está explícito quando falta a chave
-  }
-  if (!rawKey) {
-    missing.push("GOOGLE_SERVICE_ACCOUNT_KEY");
-    return { configured: false, rootFolderId, credentials: null, missing };
-  }
+  if (!clientId) missing.push("GOOGLE_OAUTH_CLIENT_ID");
+  if (!clientSecret) missing.push("GOOGLE_OAUTH_CLIENT_SECRET");
+  if (!refreshToken) missing.push("GOOGLE_OAUTH_REFRESH_TOKEN");
 
-  try {
-    let jsonStr = rawKey;
-    // Suporta chave em Base64 caso o usuário tenha codificado ao configurar na Vercel
-    if (!jsonStr.startsWith("{") && !jsonStr.startsWith('"')) {
-      const decoded = Buffer.from(jsonStr, "base64").toString("utf8").trim();
-      if (decoded.startsWith("{")) {
-        jsonStr = decoded;
-      }
-    }
-    // Remove aspas externas extras caso tenham sido coladas acidentalmente
-    if (jsonStr.startsWith('"') && jsonStr.endsWith('"')) {
-      jsonStr = JSON.parse(jsonStr);
-    }
-
-    const parsed = JSON.parse(jsonStr) as Partial<ServiceAccountCredentials>;
-    if (!parsed.client_email || !parsed.private_key) {
-      return {
-        configured: false,
-        rootFolderId,
-        credentials: null,
-        missing: ["GOOGLE_SERVICE_ACCOUNT_KEY (JSON incompleto: faltam client_email ou private_key)"],
-        parseError: "JSON da conta de serviço não contém client_email e private_key.",
-      };
-    }
-
-    return {
-      configured: true,
-      rootFolderId,
-      credentials: {
-        client_email: parsed.client_email,
-        private_key: parsed.private_key.replace(/\\n/g, "\n"),
-        project_id: parsed.project_id,
-      },
-      missing: [],
-    };
-  } catch (err: any) {
+  if (missing.length > 0) {
     return {
       configured: false,
+      authMode: "oauth2",
       rootFolderId,
       credentials: null,
-      missing: ["GOOGLE_SERVICE_ACCOUNT_KEY (JSON inválido)"],
-      parseError: err?.message || "Erro ao interpretar GOOGLE_SERVICE_ACCOUNT_KEY.",
+      missing,
     };
   }
+
+  return {
+    configured: true,
+    authMode: "oauth2",
+    rootFolderId,
+    credentials: {
+      clientId,
+      clientSecret,
+      refreshToken,
+    },
+    missing: [],
+  };
 }
 
 function getExtensionFromMime(mimeType: string): string {
@@ -254,12 +229,13 @@ function translateStatus(status?: string | null): string {
 
 /**
  * GET /api/export-drive
- * Informa apenas se a integração com o Google Drive está configurada (sem expor segredos).
+ * Informa apenas se a integração OAuth2 com o Google Drive está configurada (sem expor segredos).
  */
 export async function GET() {
   const cfg = getDriveConfigStatus();
   return NextResponse.json({
     configured: cfg.configured,
+    authMode: cfg.authMode,
     rootFolderId: cfg.rootFolderId,
     missing: cfg.missing,
   });
@@ -269,8 +245,8 @@ export async function GET() {
  * POST /api/export-drive
  * Body: { type: "maintenance" | "payment", id: string }
  *
- * Fluxo seguro:
- * 1. Valida configuração da conta de serviço (se ausente, responde amigavelmente sem erro e sem apagar nada).
+ * Fluxo seguro (OAuth2 na conta Google do gestor):
+ * 1. Valida configuração OAuth2 (se ausente, responde amigavelmente sem erro e sem apagar nada).
  * 2. Busca o registro e todas as fotos no Supabase.
  * 3. Cria a estrutura de subpastas estritamente DENTRO da pasta raiz (sem duplicar).
  * 4. Faz upload de todas as fotos + ficha resumo (00-ficha-resumo.txt).
@@ -293,15 +269,15 @@ export async function POST(request: Request) {
       );
     }
 
-    // 1. Verifica se a conta de serviço do Google Drive está configurada
+    // 1. Verifica se as credenciais OAuth2 do Google Drive estão configuradas
     const cfg = getDriveConfigStatus();
     if (!cfg.configured || !cfg.credentials) {
       return NextResponse.json({
         ok: false,
         notConfigured: true,
+        authMode: cfg.authMode,
         missing: cfg.missing,
-        message:
-          "Exportação ainda não configurada — falta criar a conta de serviço no Google Cloud, compartilhar a pasta raiz como Editor e configurar a chave GOOGLE_SERVICE_ACCOUNT_KEY na Vercel. Nenhuma foto foi apagada do aplicativo.",
+        message: `Exportação ainda não configurada — faltam as credenciais OAuth2 do Google Drive na Vercel (${cfg.missing.join(", ")}). Nenhuma foto foi apagada do aplicativo.`,
       });
     }
 
@@ -322,17 +298,17 @@ export async function POST(request: Request) {
 
     const supabase = createClient(supabaseUrl, supabaseKey);
 
-    // 3. Conecta no Google Drive via Conta de Serviço
-    const auth = new google.auth.GoogleAuth({
-      credentials: {
-        client_email: cfg.credentials.client_email,
-        private_key: cfg.credentials.private_key,
-      },
-      scopes: ["https://www.googleapis.com/auth/drive"],
+    // 3. Conecta no Google Drive via OAuth2 (usa a cota de armazenamento da própria conta Google do gestor)
+    const oauth2Client = new google.auth.OAuth2(
+      cfg.credentials.clientId,
+      cfg.credentials.clientSecret
+    );
+    oauth2Client.setCredentials({
+      refresh_token: cfg.credentials.refreshToken,
     });
-    const drive = google.drive({ version: "v3", auth });
+    const drive = google.drive({ version: "v3", auth: oauth2Client });
 
-    // Valida que a pasta raiz existe e é acessível pela conta de serviço (nunca cria fora dela)
+    // Valida que a pasta raiz existe e é acessível pela conta autorizada (nunca cria fora dela)
     try {
       const rootCheck = await drive.files.get({
         fileId: cfg.rootFolderId,
@@ -354,10 +330,14 @@ export async function POST(request: Request) {
         );
       }
     } catch (rootErr: any) {
+      const errDetail = rootErr?.message || "Acesso negado";
+      const isInvalidGrant = errDetail.toLowerCase().includes("invalid_grant");
       return NextResponse.json(
         {
           ok: false,
-          message: `A conta de serviço não conseguiu acessar a pasta raiz "Seven Drive - Arquivo" (${cfg.rootFolderId}). Verifique se a pasta foi compartilhada com o e-mail da conta de serviço como Editor. Detalhe: ${rootErr?.message || "Acesso negado"}. Nenhuma foto foi apagada.`,
+          message: isInvalidGrant
+            ? "O token OAuth2 do Google Drive expirou ou foi revogado (invalid_grant). Será necessário autorizar novamente o acesso OAuth2. Nenhuma foto foi apagada."
+            : `Não foi possível acessar a pasta raiz "Seven Drive - Arquivo" (${cfg.rootFolderId}) via OAuth2. Detalhe: ${errDetail}. Nenhuma foto foi apagada.`,
         },
         { status: 403 }
       );
@@ -775,15 +755,13 @@ export async function POST(request: Request) {
   } catch (err: any) {
     console.error("Erro na rota /api/export-drive:", err);
     const rawMsg = err?.message || "Erro inesperado ao exportar para o Google Drive.";
-    const isQuotaError =
-      rawMsg.toLowerCase().includes("storagequotaexceeded") ||
-      rawMsg.toLowerCase().includes("service accounts do not have storage quota");
+    const isInvalidGrant = rawMsg.toLowerCase().includes("invalid_grant");
 
     return NextResponse.json(
       {
         ok: false,
-        message: isQuotaError
-          ? "O Google Drive recusou o upload pela cota da Conta de Serviço (contas Gmail pessoais exigem Drive Compartilhado do Google Workspace ou autenticação OAuth). Nenhuma foto foi apagada do aplicativo."
+        message: isInvalidGrant
+          ? "A autorização OAuth2 do Google Drive expirou ou foi revogada (invalid_grant). Nenhuma foto foi apagada do aplicativo."
           : `Erro ao exportar para o Google Drive: ${rawMsg}. Nenhuma foto foi apagada do aplicativo.`,
       },
       { status: 500 }
