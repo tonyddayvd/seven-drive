@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   ChevronRight,
   Receipt,
+  RefreshCw,
 } from "lucide-react";
 
 export default function AdminDashboardPage() {
@@ -28,13 +29,26 @@ export default function AdminDashboardPage() {
     expenses,
     getVehicleFinancialSummary,
     activeAlerts,
+    clearOrphanMockData,
+    refreshDataFromCloud,
   } = useSevenDrive();
 
-  const { clearOrphanMockData } = useSevenDrive();
+  const [isRefreshing, setIsRefreshing] = React.useState(false);
 
-  // Executa limpeza automática de resquícios de veículos excluídos
+  const handleManualRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await refreshDataFromCloud();
+    } finally {
+      setTimeout(() => setIsRefreshing(false), 500);
+    }
+  };
+
+  // Executa limpeza automática de resquícios de veículos excluídos apenas quando há veículos carregados
   React.useEffect(() => {
-    clearOrphanMockData();
+    if (vehicles.length > 0) {
+      clearOrphanMockData();
+    }
   }, [vehicles.length]);
 
   const existingVehicleIds = new Set(vehicles.map((v) => v.id));
@@ -80,6 +94,16 @@ export default function AdminDashboardPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            disabled={isRefreshing}
+            className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs border border-zinc-700 transition"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin text-blue-400" : "text-zinc-400"}`} />
+            <span>{isRefreshing ? "Sincronizando..." : "Atualizar"}</span>
+          </button>
+
           <Link
             href="/admin/despesas"
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-bold text-xs border border-zinc-700 transition"

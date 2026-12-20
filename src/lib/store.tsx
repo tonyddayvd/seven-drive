@@ -493,7 +493,9 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
   };
 
   // Limpeza de Dados Órfãos (Garante que custos e dados de veículos deletados sumam do Dashboard)
+  // Trava de segurança: nunca limpa nada enquanto os dados da nuvem não carregaram ou se não há veículos em memória.
   const clearOrphanMockData = () => {
+    if (!isCloudLoaded || vehicles.length === 0) return;
     const existingVehIds = new Set(vehicles.map((v) => v.id));
     const existingDriverIds = new Set(profiles.map((p) => p.id));
 
