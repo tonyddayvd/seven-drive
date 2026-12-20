@@ -1,8 +1,10 @@
 "use client";
 
 import React, { useState, useMemo } from "react";
+import Link from "next/link";
 import { useSevenDrive } from "@/lib/store";
-import { formatCurrency, formatPlate } from "@/lib/utils";
+import { formatCurrency, formatKM, formatPlate } from "@/lib/utils";
+import { parseDriveArchive } from "@/lib/drive-archive";
 import {
   Receipt,
   Plus,
@@ -18,21 +20,51 @@ import {
   Filter,
   Layers,
   Upload,
+  Wrench,
+  RefreshCw,
+  FolderCheck,
 } from "lucide-react";
 
 type ExpenseType = "seguro" | "ipva" | "licenciamento" | "taxa" | "manutencao" | "outros";
+type UnifiedCategory = ExpenseType | "revisao_manutencao" | "multa";
 
-const categoryLabels: Record<ExpenseType, { label: string; color: string; bg: string }> = {
+const categoryLabels: Record<UnifiedCategory, { label: string; color: string; bg: string }> = {
   seguro: { label: "Seguro do Carro", color: "text-blue-400 border-blue-500/30", bg: "bg-blue-500/10" },
   ipva: { label: "IPVA", color: "text-purple-400 border-purple-500/30", bg: "bg-purple-500/10" },
   licenciamento: { label: "Licenciamento / DPVAT", color: "text-amber-400 border-amber-500/30", bg: "bg-amber-500/10" },
   taxa: { label: "Taxa / Emplacamento / Detran", color: "text-emerald-400 border-emerald-500/30", bg: "bg-emerald-500/10" },
   manutencao: { label: "Manutenção Operacional", color: "text-orange-400 border-orange-500/30", bg: "bg-orange-500/10" },
+  revisao_manutencao: { label: "Revisão / Manutenção", color: "text-amber-300 border-amber-500/40", bg: "bg-amber-500/15" },
+  multa: { label: "Multa (Locador)", color: "text-red-400 border-red-500/30", bg: "bg-red-500/10" },
   outros: { label: "Outros Custos", color: "text-zinc-300 border-zinc-600", bg: "bg-zinc-800" },
 };
 
+interface ConsolidatedCostItem {
+  key: string;
+  id: string;
+  source: "expense" | "maintenance" | "fine";
+  vehicle_id: string;
+  tipo: UnifiedCategory;
+  descricao: string;
+  subtitulo?: string;
+  data: string;
+  created_at: string;
+  valor: number;
+  comprovante_url?: string | null;
+  driveFolderUrl?: string | null;
+  hasMaintenanceMedia?: boolean;
+}
+
 export default function DespesasPage() {
-  const { vehicles, expenses, addExpense, deleteExpense } = useSevenDrive();
+  const {
+    vehicles,
+    expenses,
+    maintenances,
+    fines,
+    addExpense,
+    deleteExpense,
+    refreshDataFromCloud,
+  } = useSevenDrive();
 
   const [selectedVehicleFilter, setSelectedVehicleFilter] = useState<string>("todos");
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>("todas");
@@ -40,6 +72,16 @@ export default function DespesasPage() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [viewingDocUrl, setViewingDocUrl] = useState<string | null>(null);
   const [docFileName, setDocFileName] = useState<string>("");
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const handleManualRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      await refreshDataFromCloud();
+    } finally {
+      setTimeout(() => setIsRefreshing(false), 500);
+    }
+  };
 
   // Form State
   const [formData, setFormData] = useState<{
@@ -91,7 +133,8 @@ export default function DespesasPage() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!formData.vehicle_id) {
+    const resolvedVehicleId = formData.vehicle_id || vehicles[0]?.id || "";
+    if (!resolvedVehicleId) {
       alert("Por favor selecione um veículo.");
       return;
     }
@@ -103,7 +146,7 @@ export default function DespesasPage() {
     }
 
     addExpense({
-      vehicle_id: formData.vehicle_id,
+      vehicle_id: resolvedVehicleId,
       tipo: formData.tipo,
       valor: valorNum,
       data_despesa: formData.data_despesa,
@@ -111,44 +154,138 @@ export default function DespesasPage() {
       comprovante_url: formData.comprovante_url || null,
     });
 
-    const veh = vehicles.find((v) => v.id === formData.vehicle_id);
+    const veh = vehicles.find((v) => v.id === resolvedVehicleId);
     const label = categoryLabels[formData.tipo]?.label || "Despesa";
     setSuccessMessage(`${label} de ${formatCurrency(valorNum)} para o veículo ${veh?.placa || ""} lançado com sucesso!`);
     setIsModalOpen(false);
     setTimeout(() => setSuccessMessage(null), 5000);
   };
 
+  const existingVehicleIds = useMemo(() => new Set(vehicles.map((v) => v.id)), [vehicles]);
+
+  // Extrato unificado de TODOS os custos que abatem do Saldo Líquido Real:
+  // Despesas Extras (expenses) + Revisões & Manutenções Aprovadas/Concluídas (maintenances) + Multas pagas pelo locador (fines)
+  const consolidatedCosts = useMemo<ConsolidatedCostItem[]>(() => {
+    const items: ConsolidatedCostItem[] = [];
+
+    expenses
+      .filter((e) => existingVehicleIds.size === 0 || existingVehicleIds.has(e.vehicle_id))
+      .forEach((exp) => {
+        items.push({
+          key: `exp-${exp.id}`,
+          id: exp.id,
+          source: "expense",
+          vehicle_id: exp.vehicle_id,
+          tipo: exp.tipo,
+          descricao: exp.descricao || "Sem descrição informada",
+          data: exp.data_despesa,
+          created_at: exp.created_at,
+          valor: Number(exp.valor || 0),
+          comprovante_url: exp.comprovante_url,
+        });
+      });
+
+    maintenances
+      .filter(
+        (m) =>
+          (m.status === "aprovado" || m.status === "concluido") &&
+          (existingVehicleIds.size === 0 || existingVehicleIds.has(m.vehicle_id))
+      )
+      .forEach((m) => {
+        const archive = parseDriveArchive(m.observacoes);
+        items.push({
+          key: `maint-${m.id}`,
+          id: m.id,
+          source: "maintenance",
+          vehicle_id: m.vehicle_id,
+          tipo: "revisao_manutencao",
+          descricao: m.tipo_item,
+          subtitulo: `${formatKM(m.km_realizado)} • ${m.status === "aprovado" ? "Aprovado" : "Concluído"}`,
+          data: m.data_realizada,
+          created_at: m.created_at,
+          valor: Number(m.valor_custo || 0),
+          driveFolderUrl: archive.archived ? archive.folderUrl : null,
+          hasMaintenanceMedia: Boolean(!archive.archived && (m.foto_nota_url || m.foto_odometro_url)),
+        });
+      });
+
+    fines
+      .filter(
+        (f) =>
+          f.status_pagamento === "pago_locador" &&
+          (existingVehicleIds.size === 0 || existingVehicleIds.has(f.vehicle_id))
+      )
+      .forEach((f) => {
+        items.push({
+          key: `fine-${f.id}`,
+          id: f.id,
+          source: "fine",
+          vehicle_id: f.vehicle_id,
+          tipo: "multa",
+          descricao: f.descricao || `Multa ${f.auto_infracao}`,
+          data: (f.data_infracao || "").slice(0, 10),
+          created_at: f.created_at,
+          valor: Number(f.valor || 0),
+        });
+      });
+
+    return items.sort((a, b) => {
+      const dateDiff = new Date(b.data).getTime() - new Date(a.data).getTime();
+      if (dateDiff !== 0) return dateDiff;
+      return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+    });
+  }, [expenses, maintenances, fines, existingVehicleIds]);
+
   // Filtragem
-  const filteredExpenses = useMemo(() => {
-    return expenses.filter((exp) => {
-      const matchVeh = selectedVehicleFilter === "todos" || exp.vehicle_id === selectedVehicleFilter;
-      const matchCat = selectedCategoryFilter === "todas" || exp.tipo === selectedCategoryFilter;
+  const filteredCosts = useMemo(() => {
+    return consolidatedCosts.filter((item) => {
+      const matchVeh = selectedVehicleFilter === "todos" || item.vehicle_id === selectedVehicleFilter;
+      const matchCat =
+        selectedCategoryFilter === "todas" ||
+        item.tipo === selectedCategoryFilter ||
+        (selectedCategoryFilter === "manutencao" && item.tipo === "revisao_manutencao");
       return matchVeh && matchCat;
     });
-  }, [expenses, selectedVehicleFilter, selectedCategoryFilter]);
+  }, [consolidatedCosts, selectedVehicleFilter, selectedCategoryFilter]);
 
-  // Totais Consolidados
+  // Totais Consolidados (100% reconciliados com o Dashboard Executivo)
   const totalGeral = useMemo(() => {
-    return expenses.reduce((acc, curr) => acc + Number(curr.valor), 0);
-  }, [expenses]);
+    return consolidatedCosts.reduce((acc, curr) => acc + curr.valor, 0);
+  }, [consolidatedCosts]);
+
+  const totalRevisoesMaint = useMemo(() => {
+    return consolidatedCosts
+      .filter((i) => i.source === "maintenance")
+      .reduce((acc, curr) => acc + curr.valor, 0);
+  }, [consolidatedCosts]);
+
+  const totalManutencaoOperacional = useMemo(() => {
+    return consolidatedCosts
+      .filter((i) => i.source === "expense" && i.tipo === "manutencao")
+      .reduce((acc, curr) => acc + curr.valor, 0);
+  }, [consolidatedCosts]);
 
   const totalSeguro = useMemo(() => {
-    return expenses
+    return consolidatedCosts
       .filter((e) => e.tipo === "seguro")
-      .reduce((acc, curr) => acc + Number(curr.valor), 0);
-  }, [expenses]);
+      .reduce((acc, curr) => acc + curr.valor, 0);
+  }, [consolidatedCosts]);
 
-  const totalIpvaLic = useMemo(() => {
-    return expenses
-      .filter((e) => e.tipo === "ipva" || e.tipo === "licenciamento")
-      .reduce((acc, curr) => acc + Number(curr.valor), 0);
-  }, [expenses]);
+  const totalOutrosEParcelas = useMemo(() => {
+    return consolidatedCosts
+      .filter(
+        (e) =>
+          e.tipo !== "seguro" &&
+          e.tipo !== "manutencao" &&
+          e.tipo !== "revisao_manutencao"
+      )
+      .reduce((acc, curr) => acc + curr.valor, 0);
+  }, [consolidatedCosts]);
 
-  const totalOutros = useMemo(() => {
-    return expenses
-      .filter((e) => e.tipo !== "seguro" && e.tipo !== "ipva" && e.tipo !== "licenciamento")
-      .reduce((acc, curr) => acc + Number(curr.valor), 0);
-  }, [expenses]);
+  const approvedMaintCount = useMemo(
+    () => consolidatedCosts.filter((i) => i.source === "maintenance").length,
+    [consolidatedCosts]
+  );
 
   return (
     <div className="space-y-6">
@@ -164,13 +301,25 @@ export default function DespesasPage() {
           </p>
         </div>
 
-        <button
-          onClick={handleOpenAdd}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-lg shadow-blue-600/30 transition active:scale-95"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Lançar Novo Custo / Seguro</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            disabled={isRefreshing}
+            className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold text-zinc-200 border border-zinc-700 transition shadow-sm"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin text-blue-400" : "text-zinc-400"}`} />
+            <span>{isRefreshing ? "Sincronizando..." : "Sincronizar Nuvem"}</span>
+          </button>
+
+          <button
+            onClick={handleOpenAdd}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-lg shadow-blue-600/30 transition active:scale-95"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Lançar Novo Custo / Seguro</span>
+          </button>
+        </div>
       </div>
 
       {/* Alerta de Sucesso */}
@@ -181,18 +330,33 @@ export default function DespesasPage() {
         </div>
       )}
 
-      {/* Cards de Métricas Rápidas */}
+      {/* Cards de Métricas Rápidas (Reconciliados com o Saldo Líquido do Dashboard) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 shadow-sm">
           <div className="flex items-center justify-between text-zinc-400 mb-1.5">
-            <span className="text-xs font-semibold uppercase tracking-wider">Total de Despesas</span>
+            <span className="text-xs font-semibold uppercase tracking-wider">Total Geral de Custos</span>
             <div className="p-2 bg-red-500/10 rounded-xl text-red-400">
               <Receipt className="w-4 h-4" />
             </div>
           </div>
           <div className="text-2xl font-black text-white">{formatCurrency(totalGeral)}</div>
           <span className="text-[11px] text-zinc-500 mt-0.5 block">
-            {expenses.length} lançamento(s) na nuvem
+            {expenses.length} despesa(s) + {approvedMaintCount} revisão/manut. (abatidos no saldo)
+          </span>
+        </div>
+
+        <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 shadow-sm">
+          <div className="flex items-center justify-between text-zinc-400 mb-1.5">
+            <span className="text-xs font-semibold uppercase tracking-wider">Revisões & Manutenções</span>
+            <div className="p-2 bg-amber-500/10 rounded-xl text-amber-400">
+              <Wrench className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="text-2xl font-black text-amber-400">
+            {formatCurrency(totalRevisoesMaint + totalManutencaoOperacional)}
+          </div>
+          <span className="text-[11px] text-zinc-500 mt-0.5 block">
+            Revisões: {formatCurrency(totalRevisoesMaint)} • Extras: {formatCurrency(totalManutencaoOperacional)}
           </span>
         </div>
 
@@ -211,27 +375,14 @@ export default function DespesasPage() {
 
         <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 shadow-sm">
           <div className="flex items-center justify-between text-zinc-400 mb-1.5">
-            <span className="text-xs font-semibold uppercase tracking-wider">IPVA & Licenciamento</span>
-            <div className="p-2 bg-purple-500/10 rounded-xl text-purple-400">
-              <FileText className="w-4 h-4" />
-            </div>
-          </div>
-          <div className="text-2xl font-black text-purple-400">{formatCurrency(totalIpvaLic)}</div>
-          <span className="text-[11px] text-zinc-500 mt-0.5 block">
-            Tributos e taxas obrigatórias
-          </span>
-        </div>
-
-        <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 shadow-sm">
-          <div className="flex items-center justify-between text-zinc-400 mb-1.5">
-            <span className="text-xs font-semibold uppercase tracking-wider">Outros Custos / Taxas</span>
+            <span className="text-xs font-semibold uppercase tracking-wider">IPVA, Parcelas & Outros</span>
             <div className="p-2 bg-zinc-800 rounded-xl text-zinc-300">
               <DollarSign className="w-4 h-4" />
             </div>
           </div>
-          <div className="text-2xl font-black text-zinc-200">{formatCurrency(totalOutros)}</div>
+          <div className="text-2xl font-black text-zinc-200">{formatCurrency(totalOutrosEParcelas)}</div>
           <span className="text-[11px] text-zinc-500 mt-0.5 block">
-            Vistorias, emplacamento, outros
+            IPVA, parcelas, taxas, multas e outros
           </span>
         </div>
       </div>
@@ -268,27 +419,28 @@ export default function DespesasPage() {
               className="bg-zinc-800 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-white text-xs font-medium focus:outline-none focus:border-blue-500"
             >
               <option value="todas">Todas as Categorias</option>
+              <option value="revisao_manutencao">Revisões & Manutenções (Aprovadas)</option>
+              <option value="manutencao">Manutenção (Todas)</option>
               <option value="seguro">Seguro do Carro</option>
               <option value="ipva">IPVA</option>
               <option value="licenciamento">Licenciamento / DPVAT</option>
               <option value="taxa">Taxa / Emplacamento</option>
-              <option value="manutencao">Manutenção Operacional</option>
               <option value="outros">Outros Custos</option>
             </select>
           </div>
         </div>
       </div>
 
-      {/* Tabela de Lançamentos */}
+      {/* Tabela Consolidada de Lançamentos */}
       <div className="bg-zinc-900 border border-zinc-800 rounded-2xl overflow-hidden shadow-sm">
         <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
           <h2 className="text-sm font-bold text-white flex items-center gap-2">
             <Layers className="w-4 h-4 text-blue-500" />
-            Extrato de Custos Registrados ({filteredExpenses.length})
+            Extrato Consolidado de Custos Abatidos no Saldo ({filteredCosts.length})
           </h2>
         </div>
 
-        {filteredExpenses.length === 0 ? (
+        {filteredCosts.length === 0 ? (
           <div className="p-12 text-center text-zinc-500 space-y-3">
             <Receipt className="w-12 h-12 mx-auto text-zinc-700" />
             <p className="text-sm font-semibold text-zinc-400">
@@ -312,24 +464,24 @@ export default function DespesasPage() {
                 <tr className="border-b border-zinc-800 bg-zinc-950/60 text-zinc-400 uppercase font-semibold text-[10px] tracking-wider">
                   <th className="py-3 px-4">Veículo</th>
                   <th className="py-3 px-4">Categoria</th>
-                  <th className="py-3 px-4">Descrição</th>
-                  <th className="py-3 px-4">Data da Despesa</th>
+                  <th className="py-3 px-4">Descrição / Serviço</th>
+                  <th className="py-3 px-4">Data</th>
                   <th className="py-3 px-4 text-right">Valor</th>
                   <th className="py-3 px-4 text-center">Comprovante</th>
                   <th className="py-3 px-4 text-center">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 text-zinc-300">
-                {filteredExpenses.map((exp) => {
-                  const veh = vehicles.find((v) => v.id === exp.vehicle_id);
-                  const cat = categoryLabels[exp.tipo] || categoryLabels.outros;
+                {filteredCosts.map((item) => {
+                  const veh = vehicles.find((v) => v.id === item.vehicle_id);
+                  const cat = categoryLabels[item.tipo] || categoryLabels.outros;
 
                   return (
-                    <tr key={exp.id} className="hover:bg-zinc-800/40 transition">
+                    <tr key={item.key} className="hover:bg-zinc-800/40 transition">
                       <td className="py-3.5 px-4 font-bold text-white">
                         <div>{veh ? `${veh.marca} ${veh.modelo}` : "Veículo Removido"}</div>
                         <span className="font-mono text-[11px] text-zinc-400">
-                          {veh ? formatPlate(veh.placa) : exp.vehicle_id}
+                          {veh ? formatPlate(veh.placa) : item.vehicle_id}
                         </span>
                       </td>
 
@@ -341,25 +493,52 @@ export default function DespesasPage() {
                         </span>
                       </td>
 
-                      <td className="py-3.5 px-4 max-w-xs truncate text-zinc-300">
-                        {exp.descricao || "Sem descrição informada"}
+                      <td className="py-3.5 px-4 max-w-xs text-zinc-200">
+                        <div className="font-semibold truncate">{item.descricao}</div>
+                        {item.subtitulo && (
+                          <span className="text-[10px] text-zinc-400 font-mono block">
+                            {item.subtitulo}
+                          </span>
+                        )}
                       </td>
 
                       <td className="py-3.5 px-4 font-mono text-zinc-400">
                         <div className="flex items-center gap-1.5">
                           <Calendar className="w-3.5 h-3.5 text-zinc-500" />
-                          {exp.data_despesa.split("-").reverse().join("/")}
+                          {item.data ? item.data.split("-").reverse().join("/") : "-"}
                         </div>
                       </td>
 
                       <td className="py-3.5 px-4 text-right font-black text-sm text-red-400">
-                        - {formatCurrency(Number(exp.valor))}
+                        - {formatCurrency(item.valor)}
                       </td>
 
                       <td className="py-3.5 px-4 text-center">
-                        {exp.comprovante_url ? (
+                        {item.source === "maintenance" ? (
+                          item.driveFolderUrl ? (
+                            <a
+                              href={item.driveFolderUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/80 text-emerald-300 text-[11px] font-bold border border-emerald-500/40 transition"
+                            >
+                              <FolderCheck className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Drive</span>
+                            </a>
+                          ) : item.hasMaintenanceMedia ? (
+                            <Link
+                              href="/admin/manutencoes"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-950/60 hover:bg-amber-900/80 text-amber-300 text-[11px] font-bold border border-amber-500/40 transition"
+                            >
+                              <Wrench className="w-3.5 h-3.5" />
+                              <span>Ver em Manutenções</span>
+                            </Link>
+                          ) : (
+                            <span className="text-[11px] text-zinc-600">Sem anexo</span>
+                          )
+                        ) : item.comprovante_url ? (
                           <button
-                            onClick={() => setViewingDocUrl(exp.comprovante_url!)}
+                            onClick={() => setViewingDocUrl(item.comprovante_url!)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-950/60 hover:bg-blue-900 text-blue-300 text-[11px] font-bold border border-blue-800/80 transition"
                           >
                             <FileText className="w-3.5 h-3.5" />
@@ -371,17 +550,28 @@ export default function DespesasPage() {
                       </td>
 
                       <td className="py-3.5 px-4 text-center">
-                        <button
-                          onClick={() => {
-                            if (confirm(`Deseja realmente remover esta despesa de ${formatCurrency(Number(exp.valor))}?`)) {
-                              deleteExpense(exp.id);
-                            }
-                          }}
-                          className="p-1.5 rounded-lg bg-zinc-800 hover:bg-red-900/60 text-zinc-400 hover:text-red-300 transition"
-                          title="Excluir Custo"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {item.source === "expense" ? (
+                          <button
+                            onClick={() => {
+                              if (confirm(`Deseja realmente remover esta despesa de ${formatCurrency(item.valor)}?`)) {
+                                deleteExpense(item.id);
+                              }
+                            }}
+                            className="p-1.5 rounded-lg bg-zinc-800 hover:bg-red-900/60 text-zinc-400 hover:text-red-300 transition"
+                            title="Excluir Custo"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <Link
+                            href="/admin/manutencoes"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-[11px] font-semibold transition"
+                            title="Gerenciar na aba Manutenções"
+                          >
+                            <Wrench className="w-3 h-3 text-amber-400" />
+                            <span>Gerenciar</span>
+                          </Link>
+                        )}
                       </td>
                     </tr>
                   );

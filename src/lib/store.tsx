@@ -310,7 +310,12 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         }
 
         if (!expensesRes.error && Array.isArray(expensesRes.data)) {
-          setExpenses(expensesRes.data);
+          const sortedExpenses = [...expensesRes.data].sort((a: any, b: any) => {
+            const d = new Date(b.data_despesa).getTime() - new Date(a.data_despesa).getTime();
+            if (d !== 0) return d;
+            return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+          });
+          setExpenses(sortedExpenses);
         }
 
         if (!settingsRes.error && Array.isArray(settingsRes.data) && settingsRes.data.length > 0) {
@@ -1149,8 +1154,15 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
   };
 
   const addMaintenance = async (maintData: Omit<Maintenance, "id" | "created_at">) => {
+    const resolvedVehicleId = maintData.vehicle_id || vehicles[0]?.id || "";
+    if (!resolvedVehicleId) {
+      console.error("Não foi possível salvar manutenção: nenhum veículo selecionado.");
+      return;
+    }
+
     const newMaint: Maintenance = {
       ...maintData,
+      vehicle_id: resolvedVehicleId,
       id: `maint-${Date.now()}`,
       created_at: new Date().toISOString(),
     };
@@ -1158,7 +1170,7 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
 
     // Só atualiza o KM do veículo se a manutenção estiver aprovada ou se o KM informado for plausível (< +30.000 do atual)
     if (maintData.km_realizado) {
-      const veh = vehicles.find((v) => v.id === maintData.vehicle_id);
+      const veh = vehicles.find((v) => v.id === resolvedVehicleId);
       if (veh && maintData.km_realizado > veh.km_atual && (maintData.km_realizado - veh.km_atual) <= 30000) {
         updateVehicle(veh.id, { km_atual: maintData.km_realizado });
       }
@@ -1181,7 +1193,10 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
         status: newMaint.status || "solicitado",
         observacoes: `[${(newMaint.categoria || "corretiva").toUpperCase()} | ${(newMaint.forma_pagamento_responsavel || "desconto_aluguel").toUpperCase()}] ${newMaint.observacoes || ""}`.trim(),
       };
-      await supabase.from("maintenances").insert([cloudPayload]);
+      const { error } = await supabase.from("maintenances").insert([cloudPayload]);
+      if (error) {
+        console.error("Erro ao salvar manutenção no Supabase:", error);
+      }
     } catch (err) {
       console.warn("Aviso ao salvar manutenção no Supabase:", err);
     }
@@ -1236,8 +1251,15 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
 
   // Despesas (Custos Extras: Seguro, IPVA, Licenciamento, etc.)
   const addExpense = async (expData: Omit<Expense, "id" | "created_at">) => {
+    const resolvedVehicleId = expData.vehicle_id || vehicles[0]?.id || "";
+    if (!resolvedVehicleId) {
+      console.error("Não foi possível salvar despesa: nenhum veículo selecionado.");
+      return;
+    }
+
     const newExp: Expense = {
       ...expData,
+      vehicle_id: resolvedVehicleId,
       id: `exp-${Date.now()}`,
       created_at: new Date().toISOString(),
     };
@@ -1245,7 +1267,10 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
 
     try {
       const supabase = createClient();
-      await supabase.from("expenses").insert([newExp]);
+      const { error } = await supabase.from("expenses").insert([newExp]);
+      if (error) {
+        console.error("Erro ao salvar despesa no Supabase:", error);
+      }
     } catch (err) {
       console.error("Erro ao salvar despesa no Supabase:", err);
     }
@@ -1273,12 +1298,14 @@ export function SevenDriveProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
-  // Saldo Líquido Consolidado por Veículo (Filtra rigorosamente)
+  // Saldo Líquido Consolidado por Veículo (Filtra rigorosamente apenas receitas confirmadas e manutenções aprovadas/concluídas)
   const getVehicleFinancialSummary = (vehicleId: string) => {
     const confirmedPayments = payments.filter((p) => p.vehicle_id === vehicleId && p.status === "confirmado");
     const receitas = confirmedPayments.reduce((acc, curr) => acc + Number(curr.valor), 0);
 
-    const vehicleMaintenances = maintenances.filter((m) => m.vehicle_id === vehicleId);
+    const vehicleMaintenances = maintenances.filter(
+      (m) => m.vehicle_id === vehicleId && (m.status === "aprovado" || m.status === "concluido")
+    );
     const totalMaint = vehicleMaintenances.reduce((acc, curr) => acc + Number(curr.valor_custo || 0), 0);
 
     const vehicleFines = fines.filter((f) => f.vehicle_id === vehicleId && f.status_pagamento === "pago_locador");

@@ -215,15 +215,31 @@ export default function ManutencoesPage() {
   // Form Log Maintenance State
   const [logForm, setLogForm] = useState({
     vehicle_id: vehicles[0]?.id || "",
-    tipo_item: maintenanceRules[0]?.nome_item || "Troca de Óleo",
-    km_realizado: 38000,
+    tipo_item: maintenanceRules[0]?.nome_item || "Troca de Óleo e Filtro",
+    km_realizado: vehicles[0]?.km_atual || 0,
     data_realizada: new Date().toISOString().split("T")[0],
-    valor_custo: 250,
-    foto_nota_url: "https://images.unsplash.com/photo-1584438784894-089d6a62b8fa?w=400&q=80",
-    foto_odometro_url: "https://images.unsplash.com/photo-1563720223185-11003d516935?w=400&q=80",
-    observacoes: "Manutenção realizada e notas anexadas.",
+    valor_custo: 0,
+    foto_nota_url: "",
+    foto_odometro_url: "",
+    observacoes: "",
     status: "concluido" as const,
   });
+
+  const handleOpenLogModal = () => {
+    const defaultVeh = vehicles[0];
+    setLogForm({
+      vehicle_id: defaultVeh?.id || "",
+      tipo_item: maintenanceRules[0]?.nome_item || "Troca de Óleo e Filtro",
+      km_realizado: defaultVeh?.km_atual || 0,
+      data_realizada: new Date().toISOString().split("T")[0],
+      valor_custo: 0,
+      foto_nota_url: "",
+      foto_odometro_url: "",
+      observacoes: "",
+      status: "concluido",
+    });
+    setIsLogModalOpen(true);
+  };
 
   const handleCreateRule = (e: React.FormEvent) => {
     e.preventDefault();
@@ -231,10 +247,27 @@ export default function ManutencoesPage() {
     setIsRuleModalOpen(false);
   };
 
-  const handleCreateLog = (e: React.FormEvent) => {
+  const handleCreateLog = async (e: React.FormEvent) => {
     e.preventDefault();
-    addMaintenance(logForm);
+    const resolvedVehicleId = logForm.vehicle_id || vehicles[0]?.id || "";
+    if (!resolvedVehicleId) {
+      alert("Nenhum veículo disponível para registrar a revisão.");
+      return;
+    }
+
+    await addMaintenance({
+      ...logForm,
+      vehicle_id: resolvedVehicleId,
+      km_realizado: Number(logForm.km_realizado) || 0,
+      valor_custo: Number(logForm.valor_custo) || 0,
+      categoria: "periodica",
+      forma_pagamento_responsavel: "locador",
+    });
     setIsLogModalOpen(false);
+    setApprovalFeedback(
+      `Revisão "${logForm.tipo_item}" de ${formatCurrency(logForm.valor_custo)} (${formatKM(logForm.km_realizado)}) registrada e computada no saldo!`
+    );
+    setTimeout(() => setApprovalFeedback(null), 6000);
     triggerBrowserNotification(
       "Seven Drive - Manutenção Registrada",
       `Manutenção de ${logForm.tipo_item} registrada com sucesso aos ${formatKM(logForm.km_realizado)}.`
@@ -279,7 +312,7 @@ export default function ManutencoesPage() {
             <span>Parametrizar Regra de KM</span>
           </button>
           <button
-            onClick={() => setIsLogModalOpen(true)}
+            onClick={handleOpenLogModal}
             className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-lg shadow-blue-600/30 transition"
           >
             <Plus className="w-4 h-4" />

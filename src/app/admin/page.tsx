@@ -45,7 +45,11 @@ export default function AdminDashboardPage() {
     .reduce((acc, curr) => acc + Number(curr.valor), 0);
 
   const totalManutencoes = maintenances
-    .filter((m) => existingVehicleIds.has(m.vehicle_id))
+    .filter(
+      (m) =>
+        (m.status === "aprovado" || m.status === "concluido") &&
+        existingVehicleIds.has(m.vehicle_id)
+    )
     .reduce((acc, curr) => acc + Number(curr.valor_custo || 0), 0);
 
   const totalMultas = fines
